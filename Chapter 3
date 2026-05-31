@@ -1,0 +1,174 @@
+import pandas as pd
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+from statsmodels.tsa.seasonal import seasonal_decompose
+
+# Этап 1: Загрузка и первичное знакомство с данными
+url = 'https://raw.githubusercontent.com/waico/SKAB/master/data/valve1/0.csv'
+
+try:
+    df = pd.read_csv(url, sep = ';', index_col='datetime', parse_dates=True)
+    print("Данные успешно загружены.")
+except Exception as e:
+    print(f"Ошибка загрузки данных: {e}")
+
+print("\n--- Общая информация о датасете ---")
+df.info()
+
+print(f"\nРазмерность данных: {df.shape[0]} строк, {df.shape[1]} столбцов (каналов)")
+
+print("\n--- Первые 5 строк данных ---")
+display(df.head())
+
+# Этап 2: Визуализация исходных данных
+sensor_columns = [col for col in df.columns if col not in ['anomaly', 'changepoint']]
+
+num_sensors = len(sensor_columns)
+fig, axes = plt.subplots(nrows=num_sensors, ncols=1, figsize=(15, 20), sharex=True)
+fig.suptitle('Визуализация многомерного временного ряда SKAB', fontsize=16)
+
+for i, col in enumerate(sensor_columns):
+    axes[i].plot(df.index, df[col], label=col, color='blue', linewidth=1)
+
+    if 'anomaly' in df.columns and df['anomaly'].sum() > 0:
+        anomalies = df[df['anomaly'] == 1]
+        for idx in anomalies.index:
+            axes[i].axvline(x=idx, color='red', alpha=0.1)
+
+    axes[i].set_ylabel('Значение')
+    axes[i].legend(loc='upper right')
+    axes[i].grid(True)
+
+axes[-1].set_xlabel('Временная метка (datetime)')
+plt.tight_layout()
+plt.subplots_adjust(top=0.96)
+plt.show()
+
+#Этап 3: Статистический анализ
+sensor_columns = [col for col in df.columns if col not in ['anomaly', 'changepoint']]
+
+# 1. Расчет основных статистических характеристик
+stats_df = df[sensor_columns].describe().to_frame() if len(sensor_columns) == 1 else df[sensor_columns].describe()
+stats_df = stats_df.rename(index={
+    'count': 'Количество (count)',
+    'mean': 'Среднее (mean)',
+    'std': 'Стд. откл. (std)',
+    'min': 'Минимум (min)',
+    '25%': '25% (Q1)',
+    '50%': '50% (Медиана / Q2)',
+    '75%': '75% (Q3)',
+    'max': 'Максимум (max)'
+})
+
+print("Таблица статистических характеристик каналов:")
+print(stats_df.round(4))
+
+# 2. Определение частоты дискретизации и равномерности интервалов
+time_diffs = pd.Series(df.index).diff().dropna()
+unique_intervals = time_diffs.unique()
+
+print("\n--- Анализ временной дискретности ряда ---")
+print(f"Минимальный интервал между кадрами: {time_diffs.min()}")
+print(f"Максимальный интервал между кадрами: {time_diffs.max()}")
+print(f"Средний интервал дискретизации: {time_diffs.mean()}")
+print(f"Количество уникальных шагов по времени: {len(unique_intervals)}")
+
+#Этап 4: Анализ пропусков и выбросов
+print("--- Этап 4. Анализ пропусков ---")
+missing_data = df[sensor_columns].isnull().mean() * 100
+print("Доля пропущенных значений (%):\n", missing_data)
+
+print("\n--- Этап 4. Поиск выбросов (правило 3-х сигм) ---")
+outliers_count = {}
+for col in sensor_columns:
+    mean = df[col].mean()
+    std = df[col].std()
+    outliers = df[(df[col] < mean - 3 * std) | (df[col] > mean + 3 * std)][col]
+    outliers_count[col] = len(outliers)
+
+outliers_df = pd.DataFrame.from_dict(outliers_count, orient='index', columns=['Количество выбросов'])
+print(outliers_df)
+
+# Этап 5: Общая диаграмма размаха
+plt.figure(figsize=(12, 6))
+sns.boxplot(data=df[sensor_columns], palette="Set2")
+plt.title('Общая диаграмма размаха для всех каналов (Этапы 4 и 5)', fontsize=14)
+plt.xticks(rotation=45)
+plt.ylabel('Значения признаков')
+plt.grid(True, axis='y', linestyle='--', alpha=0.7)
+plt.tight_layout()
+plt.show()
+
+#Этап 6: Корреляционный анализ
+print("--- Этап 6. Корреляционный анализ ---")
+
+# 1. Вычисление матрицы парных коэффициентов корреляции Пирсона
+corr_matrix = df[sensor_columns].corr(method='pearson')
+
+# Выводим матрицу в консоль для точного анализа
+print("Матрица корреляций Пирсона:")
+print(corr_matrix.round(3))
+
+# 2. Визуализация в виде тепловой карты
+plt.figure(figsize=(10, 8))
+# Настраиваем тепловую карту (аннотации внутри, цветовая шкала от -1 до 1)
+sns.heatmap(corr_matrix, annot=True, fmt=".2f", cmap='coolwarm', 
+            vmin=-1, vmax=1, center=0, square=True, linewidths=.5)
+
+plt.title('Тепловая карта корреляций Пирсона между каналами', fontsize=14)
+plt.xticks(rotation=45, ha='right')
+plt.yticks(rotation=0)
+plt.tight_layout()
+plt.show()
+
+# Этап 7: Поиск и анализ шумов
+print("--- Этап 7. Поиск и анализ шумов ---")
+
+# 1. Выбор ключевого канала для анализа шума
+target_channel = 'Accelerometer1RMS' # Ключевой датчик вибрации
+
+# 2. Декомпозиция ряда (выделение тренда, сезонности и шума)
+# period=60 означает поиск паттернов с циклом в 60 секунд
+decomposition = seasonal_decompose(df[target_channel], model='additive', period=60)
+
+trend = decomposition.trend
+seasonal = decomposition.seasonal
+residual = decomposition.resid
+
+# 3. Визуализация декомпозиции
+fig, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
+df[target_channel].plot(ax=axes[0], title='Исходный сигнал (Accelerometer1RMS)', color='blue')
+trend.plot(ax=axes[1], title='Тренд', color='orange')
+seasonal.plot(ax=axes[2], title='Сезонная компонента', color='green')
+residual.plot(ax=axes[3], title='Остатки (Шум)', color='red')
+
+for ax in axes:
+    ax.grid(True, linestyle='--', alpha=0.6)
+plt.tight_layout()
+plt.show()
+
+# 4. Расчет отношения Сигнал/Шум (SNR)
+# Выделяем полезный сигнал (Очищаем от NaN, которые появляются по краям при декомпозиции)
+valid_idx = trend.dropna().index
+signal = trend.loc[valid_idx] + seasonal.loc[valid_idx]
+noise = residual.loc[valid_idx]
+
+# Считаем дисперсии
+var_signal = np.var(signal)
+var_noise = np.var(noise)
+
+# Вычисляем SNR в децибелах
+snr_db = 10 * np.log10(var_signal / var_noise)
+print(f"\nДисперсия сигнала: {var_signal:.9f}")
+print(f"Дисперсия шума: {var_noise:.9f}")
+print(f"Отношение сигнал/шум (SNR): {snr_db:.2f} дБ")
+
+# 5. Визуализация распределения шума
+plt.figure(figsize=(8, 5))
+sns.histplot(noise, bins=50, kde=True, color='red', alpha=0.6)
+plt.title('Распределение шумовой компоненты (Остатков)', fontsize=14)
+plt.xlabel('Амплитуда шума')
+plt.ylabel('Частота')
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.show()
